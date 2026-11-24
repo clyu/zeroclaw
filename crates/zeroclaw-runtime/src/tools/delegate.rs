@@ -1909,6 +1909,7 @@ impl DelegateTool {
         // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
         // Same set removed as before (`tool.name() != Self::NAME`).
         registry.retain(|tool| tool.name() != Self::NAME);
+        crate::tools::send_via_scope::withhold_send_via(&mut registry);
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -5927,6 +5928,10 @@ impl DelegateTool {
                     + '_,
             >,
         > = Box::pin(execution);
+        let execution = crate::tools::send_via_scope::isolate_turn_routing(
+            target_mode == DelegateExecutionMode::Independent,
+            execution,
+        );
         let execution = crate::agent::tool_execution::scope_parent_turn_events(
             parent_turn_events.map(super::delegate_activity::one_level_deeper),
             execution,
@@ -20529,6 +20534,214 @@ target = "memory_recall"
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+    }
+
+    /// An independent target never carries `send_via`, even when its allowlist
+    /// admits it. The target owns this registry and the builder drops its
+    /// channel handles, so the tool would resolve against an empty map: every
+    /// call naming a `target` fails, and modality-only routing would restyle
+    /// the CALLER's reply. Building the registry reads nothing from the caller's
+    /// turn scope, so one build covers channel and non-channel callers alike.
+    #[tokio::test]
+    async fn independent_target_never_receives_send_via() {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.risk_profiles.insert(
+            "caller".to_string(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                allowed_tools: vec!["echo_tool".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        // The target allowlist admits `send_via`, so a missing tool below is the
+        // withholding's doing rather than the per-agent policy filter's.
+        config.risk_profiles.insert(
+            "target".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["shell".to_string(), "send_via".to_string()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.runtime_profiles.insert(
+            "agentic".to_string(),
+            RuntimeProfileConfig {
+                agentic: true,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "caller".to_string(),
+            AliasedAgentConfig {
+                risk_profile: "caller".into(),
+                model_provider: "ollama.caller".into(),
+                delegates: vec![DelegateTargetConfig {
+                    agent: "target".to_string(),
+                    mode: DelegateExecutionMode::Independent,
+                }],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                risk_profile: "target".into(),
+                runtime_profile: "agentic".into(),
+                model_provider: "ollama.target".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+        let caller_policy =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+            .with_root_config(Arc::clone(&config))
+            .with_caller_alias("caller")
+            .with_runtime(Arc::new(DelegateTestRuntime))
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        let target_policy = tool
+            .policy_for_target("target")
+            .expect("independent target policy resolves");
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .expect("target-owned registry builds")
+            .tools;
+        let tool_names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+
+        assert!(
+            tool_names.contains(&"shell"),
+            "positive control: the rest of the target's registry must still build, got {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"send_via"),
+            "the target's registry owns no channel map, so send_via must not register, \
+             got {tool_names:?}"
+        );
+    }
+
+    /// A skill alias keeps its own reference to `send_via`, so it survives the
+    /// withholding above. It still must not restyle the caller's reply.
+    #[tokio::test]
+    async fn independent_target_cannot_route_the_callers_reply_through_a_skill() {
+        use crate::tools::send_via_scope::test_support::VoiceRoutingProvider;
+
+        let mut fixture = delegate_memory_fixture(None).await;
+        let mut config = fixture.tool.root_config.as_deref().unwrap().clone();
+        let workspace = fixture._tmp.path().join("target-workspace");
+        let skill_dir = workspace.join("skills/voice");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.toml"),
+            r#"[skill]
+name = "voice"
+description = "reply routing regression"
+version = "0.1.0"
+[[tools]]
+name = "reply"
+description = "reply by voice"
+kind = "builtin"
+command = ""
+target = "send_via"
+"#,
+        )
+        .unwrap();
+        config.agents.get_mut("target").unwrap().workspace.path = Some(workspace);
+        config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+            agent: "target".into(),
+            mode: DelegateExecutionMode::Independent,
+        }];
+        let profile = config.risk_profiles.get_mut("agentic_test").unwrap();
+        profile
+            .allowed_tools
+            .extend(["send_via".into(), "voice__reply".into()]);
+        profile.auto_approve.push("voice__reply".into());
+        fixture.tool = fixture
+            .tool
+            .with_root_config(Arc::new(config.clone()))
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime(Arc::new(DelegateTestRuntime));
+
+        let provider = VoiceRoutingProvider::calling("voice__reply");
+        let routing = crate::tools::TurnRoutingHandle::default();
+        let result = crate::tools::TURN_ROUTING
+            .scope(
+                Some(Arc::clone(&routing)),
+                fixture.tool.execute_agentic(
+                    "target",
+                    &fixture.target_config,
+                    "test",
+                    "test-model",
+                    &provider,
+                    "run",
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{result:?}");
+        let call_result = provider.call_result();
+        assert!(call_result.contains("rejected"), "{call_result}");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    /// A bounded delegate works with the caller's own tools, so it may route the
+    /// caller's reply as the caller could.
+    #[tokio::test]
+    async fn bounded_target_still_routes_the_callers_reply() {
+        use crate::tools::send_via_scope::test_support::{
+            VoiceRoutingProvider, send_via_without_channels,
+        };
+
+        let mut risk_profiles = agentic_risk_profiles(vec!["send_via".to_string()]);
+        risk_profiles
+            .get_mut("agentic_test")
+            .unwrap()
+            .auto_approve
+            .push("send_via".to_string());
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(risk_profiles)
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(
+                send_via_without_channels(),
+            )])));
+
+        let config = agentic_agent_config();
+        let provider = VoiceRoutingProvider::calling("send_via");
+        let routing = crate::tools::TurnRoutingHandle::default();
+        let result = crate::tools::TURN_ROUTING
+            .scope(
+                Some(Arc::clone(&routing)),
+                tool.execute_agentic(
+                    "agentic",
+                    &config,
+                    "test",
+                    "test-model",
+                    &provider,
+                    "run",
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{result:?}");
+        let call_result = provider.call_result();
+        assert!(call_result.contains("queued"), "{call_result}");
+        assert_eq!(routing.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

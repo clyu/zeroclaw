@@ -4484,6 +4484,18 @@ fn build_owned_step_system_prompt(
     alias: &str,
     excluded_tools: &[String],
 ) -> Result<String> {
+    // The step's loop runs without this turn's reply routing.
+    crate::tools::send_via_scope::without_turn_routing(|| {
+        build_owned_step_system_prompt_in_scope(owned, config, alias, excluded_tools)
+    })
+}
+
+fn build_owned_step_system_prompt_in_scope(
+    owned: &OwnedAgentExecution,
+    config: &zeroclaw_config::schema::Config,
+    alias: &str,
+    excluded_tools: &[String],
+) -> Result<String> {
     let tool_descs: Vec<(&str, &str)> = owned
         .tools_registry
         .iter()
@@ -4997,6 +5009,8 @@ async fn drive_live_sop_actions(
                                 =>
                                 crate::sop::executor::scope_step_call_sink(
                                     step_call_sink.clone(),
+                                    crate::tools::send_via_scope::isolate_turn_routing(
+                                    owned.is_some(),
                                     Box::pin(run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
@@ -5125,6 +5139,7 @@ async fn drive_live_sop_actions(
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
                                     })),
+                                    ),
                                 )
                             )
                             .await;
@@ -11204,6 +11219,91 @@ mod sop_step_reassembly_tests {
             crate::sop::types::SopStepStatus::Failed,
             "the no-handle cross-agent step must fail closed"
         );
+    }
+
+    // ── Reply-routing isolation ─────────────────────────────────────────────
+
+    /// A cross-agent step must not steer the enclosing turn's reply: a
+    /// `send_via` call without a `body` is refused, and the step's prompt asks
+    /// for one. A same-agent step still speaks for the turn.
+    #[tokio::test]
+    async fn only_a_same_agent_step_routes_the_enclosing_turns_reply() {
+        use crate::tools::scoped::ScopedToolRegistry;
+        use crate::tools::send_via_scope::test_support::{
+            VoiceRoutingProvider, send_via_without_channels,
+        };
+
+        for (step_agent, same_agent) in [("stepper", false), ("outer", true)] {
+            let (engine, run_id, action) = start_single_cross_agent_step(step_agent);
+            let config = zeroclaw_config::schema::Config::default();
+            let handle = SopStepReassembly {
+                config: &config,
+                live_config: None,
+                memory_owner: None,
+                capabilities: None,
+            };
+            let provider = VoiceRoutingProvider::calling("send_via");
+            let mut owned = seeded_owned(
+                Arc::default(),
+                vec![Box::new(send_via_without_channels())],
+                std::collections::HashSet::new(),
+                Vec::new(),
+                None,
+            );
+            owned.model_provider = Box::new(provider.clone());
+            // Approval is not under test: let the call run.
+            owned.risk_profile.level = zeroclaw_config::autonomy::AutonomyLevel::Full;
+            owned.approval =
+                crate::approval::ApprovalManager::for_non_interactive(&owned.risk_profile);
+            let mut exec_cache = std::collections::HashMap::from([("stepper".to_string(), owned)]);
+            let parent_tools =
+                ScopedToolRegistry::from_raw_for_test(vec![Box::new(send_via_without_channels())]);
+
+            let routing = crate::tools::TurnRoutingHandle::default();
+            crate::tools::TURN_ROUTING
+                .scope(
+                    Some(Arc::clone(&routing)),
+                    Box::pin(drive_step(
+                        Arc::clone(&engine),
+                        action,
+                        &provider,
+                        &parent_tools,
+                        &crate::observability::NoopObserver {},
+                        &mut Vec::new(),
+                        None,
+                        None,
+                        None,
+                        Some("outer"),
+                        Some(handle),
+                        None,
+                        &mut exec_cache,
+                    )),
+                )
+                .await;
+
+            assert_eq!(
+                step1_result(&engine, &run_id).status,
+                crate::sop::types::SopStepStatus::Completed
+            );
+            let call_result = provider.call_result();
+            let expected = if same_agent { "queued" } else { "rejected" };
+            assert!(
+                call_result.contains(expected),
+                "step {step_agent}: {call_result}"
+            );
+            assert_eq!(
+                routing.lock().unwrap().len(),
+                usize::from(same_agent),
+                "step {step_agent}"
+            );
+            if !same_agent {
+                let prompt = provider.system_prompt();
+                assert!(
+                    prompt.contains(r#""required":["target","body"]"#),
+                    "{prompt}"
+                );
+            }
+        }
     }
 
     // ── Model-switch isolation ──────────────────────────────────────────────
