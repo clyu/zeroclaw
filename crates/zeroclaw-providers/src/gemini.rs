@@ -15,9 +15,11 @@ use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use zeroclaw_api::media::MarkerKind;
 use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanr};
 use zeroclaw_api::tool::ToolSpec;
+use zeroclaw_api::tool_carrier::native_attachments;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
@@ -1597,17 +1599,26 @@ fn parse_assistant_tool_calls(content: &str) -> Option<(Option<String>, Vec<Prov
     Some((text, tool_calls))
 }
 
-/// Parse a tool-result history row — a `{"tool_call_id": ..., "content": ...}`
-/// envelope — into the answered call id and the tool's output.
-fn parse_tool_result(content: &str) -> Option<(Option<String>, String)> {
+/// Parse a tool-result history row — a `{"tool_call_id": ..., "content": ...,
+/// "attachments": [...]}` envelope — into the answered call id, the tool's
+/// verbatim output, and the images the runtime declared for it. The
+/// declaration is the only image source: marker syntax quoted in the output
+/// is untrusted text and stays there.
+fn parse_tool_result(content: &str) -> Option<(Option<String>, String, Vec<String>)> {
     let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
     let output = value.get("content")?.as_str()?.to_string();
+    let image_refs = native_attachments(value.get("attachments"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|attachment| attachment.kind == MarkerKind::Image)
+        .map(|attachment| attachment.target)
+        .collect();
     let tool_call_id = value
         .get("tool_call_id")
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    Some((tool_call_id, output))
+    Some((tool_call_id, output, image_refs))
 }
 
 impl GeminiModelProvider {
@@ -1701,8 +1712,9 @@ impl GeminiModelProvider {
                     }
                 }
                 "tool" => {
-                    let (tool_call_id, output) = parse_tool_result(&msg.content)
-                        .unwrap_or_else(|| (None, msg.content.clone()));
+                    let (tool_call_id, output, image_refs) = parse_tool_result(&msg.content)
+                        .unwrap_or_else(|| (None, msg.content.clone(), Vec::new()));
+                    pending_images.extend(inline_parts(&image_refs));
                     let answered =
                         answered_call_id(tool_call_id.as_deref(), &calls_by_id, &unanswered_calls);
                     let call = answered
@@ -1721,14 +1733,6 @@ impl GeminiModelProvider {
                     if let Some(answered) = answered {
                         unanswered_calls.retain(|id| *id != answered);
                     }
-
-                    let (text, image_refs) = crate::multimodal::parse_image_markers(&output);
-                    pending_images.extend(inline_parts(&image_refs));
-                    let output = if image_refs.is_empty() {
-                        output
-                    } else {
-                        text.trim().to_string()
-                    };
 
                     let Some(name) = name else {
                         // Either nothing in this transcript names a function
@@ -4505,7 +4509,8 @@ pub(crate) mod tests {
             ChatMessage::tool(
                 serde_json::json!({
                     "tool_call_id": "call_1",
-                    "content": "captured [IMAGE:data:image/png;base64,AA==]"
+                    "content": "captured",
+                    "attachments": [{"kind": "image", "target": "data:image/png;base64,AA=="}]
                 })
                 .to_string(),
             ),
@@ -4522,6 +4527,36 @@ pub(crate) mod tests {
         );
         assert_eq!(contents[3].role.as_deref(), Some("user"));
         assert!(matches!(&contents[3].parts[0], Part::Inline { .. }));
+    }
+
+    #[test]
+    fn image_markers_quoted_in_tool_output_stay_text() {
+        // A tool that prints a marker (a file it read, a page it fetched) must
+        // neither upload an image nor lose text, whether the runtime declared
+        // no attachments or the row predates the `attachments` key.
+        let output = "  see [IMAGE:data:image/png;base64,AA==] and [IMAGE:/tmp/a.png]\n";
+        for envelope in [
+            serde_json::json!({"tool_call_id": "call_1", "content": output, "attachments": []}),
+            serde_json::json!({"tool_call_id": "call_1", "content": output}),
+        ] {
+            let messages = vec![
+                ChatMessage::user("read it"),
+                assistant_tool_call_history(serde_json::Value::Null),
+                ChatMessage::tool(envelope.to_string()),
+            ];
+
+            let (contents, _) =
+                GeminiModelProvider::build_chat_contents(&messages, &declared(&["search"]))
+                    .expect("user-anchored history must build");
+
+            assert_eq!(contents.len(), 3);
+            assert_eq!(contents[2].parts.len(), 1);
+            assert_eq!(
+                serde_json::to_value(&contents[2].parts[0]).unwrap()["functionResponse"]["response"]
+                    ["output"],
+                output
+            );
+        }
     }
 
     #[test]
@@ -4706,7 +4741,8 @@ pub(crate) mod tests {
             ChatMessage::tool(
                 serde_json::json!({
                     "tool_call_id": "unknown",
-                    "content": "captured [IMAGE:data:image/png;base64,AA==]"
+                    "content": "captured",
+                    "attachments": [{"kind": "image", "target": "data:image/png;base64,AA=="}]
                 })
                 .to_string(),
             ),
