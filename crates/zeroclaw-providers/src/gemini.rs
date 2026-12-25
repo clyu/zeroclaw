@@ -528,7 +528,9 @@ fn declares_arguments(schema: &serde_json::Value) -> bool {
     has_properties
         || names_required_arguments
         || takes_free_form_entries
-        || ["$ref", "anyOf", "oneOf"].iter().any(|key| object.contains_key(*key))
+        || ["$ref", "anyOf", "oneOf"]
+            .iter()
+            .any(|key| object.contains_key(*key))
 }
 
 /// Read one field back out of the `google` namespace of a tool call's
@@ -1524,7 +1526,10 @@ fn answered_call_id(
     unanswered_calls: &[String],
 ) -> Option<String> {
     if let Some(id) = tool_call_id.filter(|id| calls_by_id.contains_key(*id)) {
-        if unanswered_calls.iter().any(|outstanding| outstanding.as_str() == id) {
+        if unanswered_calls
+            .iter()
+            .any(|outstanding| outstanding.as_str() == id)
+        {
             return Some(id.to_string());
         }
         // A known id whose call already has its answer — a retried tool round,
@@ -1661,9 +1666,8 @@ impl GeminiModelProvider {
                     for call in tool_calls {
                         let api_id = google_extra(&call, "id");
                         let thought_signature = google_extra(&call, "thought_signature");
-                        let args = serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
-                            serde_json::Value::Object(serde_json::Map::new())
-                        });
+                        let args = serde_json::from_str(&call.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
                         unanswered_calls.push(call.id.clone());
                         calls_by_id.insert(
                             call.id,
@@ -3829,7 +3833,12 @@ pub(crate) mod tests {
         // no generation can be read from skews new. Defaulting to the legacy
         // field instead would silently strip constraints from every model
         // Google ships after generation 3.
-        for model in ["gemini-flash-latest", "gemini-exp-1206", "tuned-model-abc123", ""] {
+        for model in [
+            "gemini-flash-latest",
+            "gemini-exp-1206",
+            "tuned-model-abc123",
+            "",
+        ] {
             assert_eq!(
                 parameters_field_for_model(model),
                 ParametersField::JsonSchema,
@@ -3867,7 +3876,9 @@ pub(crate) mod tests {
             "string"
         );
         assert!(
-            function_declarations[0].get("parametersJsonSchema").is_none(),
+            function_declarations[0]
+                .get("parametersJsonSchema")
+                .is_none(),
             "parameters and parametersJsonSchema are mutually exclusive"
         );
     }
@@ -3997,7 +4008,10 @@ pub(crate) mod tests {
         let declaration = json_schema_declaration_for(&tool);
         let parameters = &declaration["parametersJsonSchema"];
 
-        assert_eq!(parameters["properties"]["filter"]["$ref"], "#/$defs/FilterSpec");
+        assert_eq!(
+            parameters["properties"]["filter"]["$ref"],
+            "#/$defs/FilterSpec"
+        );
         assert_eq!(
             parameters["$defs"]["FilterSpec"]["properties"]["field"]["type"],
             "string"
@@ -4503,8 +4517,7 @@ pub(crate) mod tests {
 
         assert_eq!(contents.len(), 4);
         assert_eq!(
-            serde_json::to_value(&contents[2].parts[0]).unwrap()["functionResponse"]["response"]
-                ["output"],
+            serde_json::to_value(&contents[2].parts[0]).unwrap()["functionResponse"]["response"]["output"],
             "captured"
         );
         assert_eq!(contents[3].role.as_deref(), Some("user"));
@@ -4655,8 +4668,7 @@ pub(crate) mod tests {
 
         assert_eq!(contents.len(), 3);
         assert_eq!(
-            serde_json::to_value(&contents[1].parts[0]).unwrap()["functionResponse"]["response"]
-                ["output"],
+            serde_json::to_value(&contents[1].parts[0]).unwrap()["functionResponse"]["response"]["output"],
             "a"
         );
         assert!(
@@ -4736,7 +4748,12 @@ pub(crate) mod tests {
         contents
             .iter()
             .flat_map(|content| &content.parts)
-            .any(|part| matches!(part, Part::FunctionCall { .. } | Part::FunctionResponse { .. }))
+            .any(|part| {
+                matches!(
+                    part,
+                    Part::FunctionCall { .. } | Part::FunctionResponse { .. }
+                )
+            })
     }
 
     #[test]
@@ -4771,10 +4788,17 @@ pub(crate) mod tests {
         let (contents, _) = GeminiModelProvider::build_chat_contents(&messages, &declared(&[]))
             .expect("user-anchored history must build");
 
-        assert_eq!(contents.len(), 3, "the narrated call gains a `[continue]` anchor");
+        assert_eq!(
+            contents.len(),
+            3,
+            "the narrated call gains a `[continue]` anchor"
+        );
         assert_eq!(contents[1].role.as_deref(), Some("model"));
         let Part::Text { text } = &contents[1].parts[0] else {
-            panic!("undeclared call should narrate, got {:?}", contents[1].parts[0]);
+            panic!(
+                "undeclared call should narrate, got {:?}",
+                contents[1].parts[0]
+            );
         };
         assert!(text.contains("search"), "got {text}");
         assert!(text.contains(r#"{"q":"rust"}"#), "got {text}");
@@ -4853,7 +4877,11 @@ pub(crate) mod tests {
 
         // user, model, the two surviving results, then the degraded one.
         assert_eq!(contents.len(), 4);
-        assert_eq!(contents[1].parts.len(), 3, "the dropped call is narrated in place");
+        assert_eq!(
+            contents[1].parts.len(),
+            3,
+            "the dropped call is narrated in place"
+        );
         assert_eq!(contents[2].parts.len(), 2);
         assert!(
             contents[2]
@@ -5080,7 +5108,10 @@ pub(crate) mod tests {
         };
 
         let json = serde_json::to_value(&request).unwrap();
-        assert_eq!(json["tools"][0]["functionDeclarations"][0]["name"], "search");
+        assert_eq!(
+            json["tools"][0]["functionDeclarations"][0]["name"],
+            "search"
+        );
     }
 
     #[test]
